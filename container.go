@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -304,11 +305,12 @@ func containerStatus(name string) ContainerStatus {
 	return ContainerStatus{Name: name, State: stateRunning, PID: state.PID}
 }
 
-// ContainerExec runs a command inside an existing container's namespaces.
-func ContainerExec(name string, command []string) error {
+// ContainerExec runs a command inside an existing container's namespaces
+// and returns its exit code.
+func ContainerExec(name string, command []string) (int, error) {
 	state, running := runningState(name)
 	if !running {
-		return fmt.Errorf("container %s is not running", name)
+		return 0, fmt.Errorf("container %s is not running", name)
 	}
 
 	// Enter the container's namespaces via nsenter
@@ -324,5 +326,19 @@ func ContainerExec(name string, command []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	return cmd.Run()
+	return commandExitCode(cmd.Run())
+}
+
+// commandExitCode returns the exit code of a command that ran, following the
+// shell convention of 128+signal for a command killed by a signal. An error
+// other than an exit status is returned as it is.
+func commandExitCode(err error) (int, error) {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return 0, err
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal()), nil
+	}
+	return exitErr.ExitCode(), nil
 }

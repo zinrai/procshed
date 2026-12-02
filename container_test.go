@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"os/exec"
 	"testing"
 )
 
@@ -75,5 +77,33 @@ func TestParseStartTimeErrors(t *testing.T) {
 				t.Error("parseStartTime() expected error, got nil")
 			}
 		})
+	}
+}
+
+func TestCommandExitCode(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+		want   int
+	}{
+		{"exit success", "exit 0", 0},
+		{"exit status", "exit 127", 127},
+		{"killed by signal", "kill -TERM $$", 143},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := commandExitCode(exec.Command("sh", "-c", tt.script).Run())
+			if err != nil || got != tt.want {
+				t.Errorf("commandExitCode() = %d, %v, want %d, nil", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCommandExitCodeNotExitError(t *testing.T) {
+	notRun := errors.New("executable file not found")
+	if _, err := commandExitCode(notRun); err != notRun {
+		t.Errorf("commandExitCode() error = %v, want %v", err, notRun)
 	}
 }

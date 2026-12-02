@@ -165,8 +165,10 @@ func cmdExec(args []string) {
 	name := args[0]
 	command := args[1:]
 
-	if err := ContainerExec(name, command); err != nil {
+	code, err := ContainerExec(name, command)
+	if err != nil {
 		slog.Error("failed to exec", "name", name, "error", err)
 		os.Exit(1)
 	}
+	os.Exit(code)
 }
