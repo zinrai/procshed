@@ -2,7 +2,7 @@
 
 procshed is influenced by the approach of [MINCS](https://github.com/mhiramat/mincs) (Mini Container Shellscripts).
 
-Designed as ephemeral, procshed delegates network infrastructure to [netshed](https://github.com/zinrai/netshed) and provides isolation through Linux namespaces and rootfs protection via overlayfs.
+procshed delegates network infrastructure to [netshed](https://github.com/zinrai/netshed) and provides isolation through Linux namespaces. Each container runs on its own copy of a template rootfs.
 
 ```mermaid
 graph TB
@@ -22,6 +22,33 @@ graph TB
 
 From procshed's perspective, a bridge created by netshed is simply an existing L2 switch — procshed just plugs a cable into it.
 
+## Lifecycle
+
+```
+ (none) --create--> stopped --start--> running
+   ^                 |  ^                |
+   +-----delete------+  +------stop------+
+```
+
+| Command | Acts on                 | Skips                           | Refuses when                  |
+|---------|-------------------------|---------------------------------|-------------------------------|
+| create  | rootfs                  | containers with a rootfs        | -                             |
+| start   | init process and veths  | running containers              | any container is not created  |
+| stop    | init process and veths  | stopped containers              | -                             |
+| delete  | rootfs                  | -                               | any container is running      |
+
+Every command acts on all containers in the config. A config is the unit that is operated on together; containers that need to be operated on separately belong in separate configs. `start` and `delete` check every container before acting on any, so a config is not left partly started or partly deleted.
+
+The state of a running container lives in `/run/procshed/<name>/state.json`. Because `/run` is a tmpfs, a reboot leaves every container stopped, with its rootfs kept.
+
+## Rootfs
+
+`create` copies the template with `cp -a --reflink=auto` into `/var/local/procshed/containers/<name>/rootfs`. The copy goes to `rootfs.tmp` first and is renamed when complete. On a filesystem with reflink support (btrfs, XFS) the copy is instant and shares blocks with the template.
+
+The copy is a snapshot of the template at the time of `create`. Later changes to the template, or to `rootfs` in the config, do not reach a container that already exists; `delete` and `create` it to start over from the template.
+
+overlayfs is not used. An upper layer only makes sense on top of the lower layer it was written against: once the template is updated, files copied up from the old template would be mixed with the new one. Keeping the upper layer across stop and start would therefore require the template to never change. A full copy has no such dependency.
+
 ## Isolation Level
 
 ### What is implemented
@@ -29,7 +56,7 @@ From procshed's perspective, a bridge created by netshed is simply an existing L
 | Item                        | Description                                                                 |
 |-----------------------------|-----------------------------------------------------------------------------|
 | PID namespace               | Only processes within the container are visible from inside                 |
-| Mount namespace + overlayfs | Filesystem changes do not affect the host                                   |
+| Mount namespace + rootfs    | Filesystem changes do not affect the host or the template                   |
 | UTS namespace               | Hostname is independent per container                                       |
 | IPC namespace               | System V IPC (shared memory, semaphores) is isolated                        |
 | Net namespace               | Network interfaces, routing tables, and iptables are isolated               |
@@ -48,7 +75,6 @@ From procshed's perspective, a bridge created by netshed is simply an existing L
 | /sys partial masking   | `/sys/firmware`, etc. are readable from inside the container                  |
 | User namespace         | Root inside the container is the same as root on the host                     |
 | cgroup resource limits | No CPU or memory resource limits                                              |
-| Container stop/restart | No upper layer persistence or restoration                                     |
 | OCI image management   | rootfs must be prepared in advance using debootstrap or similar tools         |
 
 ### Comparison with Docker
@@ -56,7 +82,7 @@ From procshed's perspective, a bridge created by netshed is simply an existing L
 | Item                        | procshed | Docker   |
 |-----------------------------|----------|----------|
 | PID namespace               | yes      | yes      |
-| Mount namespace + overlayfs | yes      | yes      |
+| Mount namespace             | yes      | yes      |
 | UTS namespace               | yes      | yes      |
 | IPC namespace               | yes      | yes      |
 | Net namespace               | yes      | yes      |

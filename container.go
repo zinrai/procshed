@@ -12,30 +12,35 @@ import (
 	"syscall"
 )
 
-const stateDir = "/var/local/procshed"
+// Not under the rootfs directory: on tmpfs, a reboot leaves every container stopped
+const stateDir = "/run/procshed"
+
+const (
+	stateRunning = "running"
+	stateStopped = "stopped"
+)
 
 // ContainerState is persisted to disk for each running container.
 type ContainerState struct {
 	Name      string `json:"name"`
 	PID       int    `json:"pid"`
 	StartTime uint64 `json:"start_time"`
-	Rootfs    string `json:"rootfs"`
-}
-
-func containerDir(name string) string {
-	return filepath.Join(stateDir, "containers", name)
 }
 
 func stateFilePath(name string) string {
-	return filepath.Join(containerDir(name), "state.json")
+	return filepath.Join(stateDir, name, "state.json")
 }
 
-func saveState(name string, state *ContainerState) error {
+func saveState(state *ContainerState) error {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("marshaling state: %w", err)
 	}
-	return os.WriteFile(stateFilePath(name), data, 0644)
+	path := stateFilePath(state.Name)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0644)
 }
 
 func loadState(name string) (*ContainerState, error) {
@@ -50,17 +55,37 @@ func loadState(name string) (*ContainerState, error) {
 	return &state, nil
 }
 
-// ContainerCreate creates and starts a container.
-func ContainerCreate(name string, cfg *ContainerConfig) error {
-	dir := containerDir(name)
+func removeState(name string) error {
+	return os.RemoveAll(filepath.Dir(stateFilePath(name)))
+}
 
-	if err := cleanStaleState(name); err != nil {
-		return err
+// runningState returns the state of the container if its process is alive.
+func runningState(name string) (*ContainerState, bool) {
+	state, err := loadState(name)
+	if err != nil {
+		return nil, false
+	}
+	return state, isContainerProcess(state)
+}
+
+func isRunning(name string) bool {
+	_, running := runningState(name)
+	return running
+}
+
+// ContainerStart starts a created container.
+func ContainerStart(name string, cfg *ContainerConfig) error {
+	if isRunning(name) {
+		slog.Info("container already running", "name", name)
+		return nil
+	}
+	if !rootfsExists(name) {
+		return fmt.Errorf("container %s is not created", name)
 	}
 
-	ov, err := OverlaySetup(dir, cfg.Rootfs)
-	if err != nil {
-		return fmt.Errorf("overlay setup: %w", err)
+	cleanupNetworks(name)
+	if err := removeState(name); err != nil {
+		return fmt.Errorf("removing stale state: %w", err)
 	}
 
 	hostname := cfg.Hostname
@@ -68,22 +93,21 @@ func ContainerCreate(name string, cfg *ContainerConfig) error {
 		hostname = name
 	}
 
-	cmd, err := startInitProcess(ov.Merged, hostname)
+	cmd, err := startInitProcess(rootfsDir(name), hostname)
 	if err != nil {
-		OverlayCleanup(dir)
 		return err
 	}
 
 	pid := cmd.Process.Pid
 
 	if err := setupContainerNetworks(name, cfg.Networks, pid); err != nil {
-		killAndCleanup(cmd, dir)
+		killInit(cmd)
 		return err
 	}
 
 	startTime, err := getProcessStartTime(pid)
 	if err != nil {
-		killAndCleanup(cmd, dir)
+		killInit(cmd)
 		return fmt.Errorf("getting process start time: %w", err)
 	}
 
@@ -91,10 +115,9 @@ func ContainerCreate(name string, cfg *ContainerConfig) error {
 		Name:      name,
 		PID:       pid,
 		StartTime: startTime,
-		Rootfs:    cfg.Rootfs,
 	}
-	if err := saveState(name, state); err != nil {
-		killAndCleanup(cmd, dir)
+	if err := saveState(state); err != nil {
+		killInit(cmd)
 		return fmt.Errorf("saving state: %w", err)
 	}
 
@@ -107,28 +130,27 @@ func ContainerCreate(name string, cfg *ContainerConfig) error {
 	return nil
 }
 
-// cleanStaleState checks for leftover state from a previous run.
-// If the container process is still alive (verified by both PID and start time),
-// it returns an error. Otherwise, it removes the stale state directory.
-func cleanStaleState(name string) error {
-	state, err := loadState(name)
-	if err != nil {
-		// No state file: check if the directory itself is leftover
-		dir := containerDir(name)
-		if _, statErr := os.Stat(dir); statErr == nil {
-			slog.Info("removing leftover container directory", "name", name, "dir", dir)
-			os.RemoveAll(dir)
-		}
-		return nil
+// ContainerStop stops a container and keeps its rootfs.
+func ContainerStop(name string) error {
+	if state, running := runningState(name); running {
+		slog.Info("killing container process", "name", name, "pid", state.PID)
+		syscall.Kill(state.PID, syscall.SIGKILL)
 	}
 
-	if isContainerProcess(state) {
-		return fmt.Errorf("container %s is already running (pid %d)", name, state.PID)
-	}
+	cleanupNetworks(name)
 
-	slog.Info("removing stale container state", "name", name, "pid", state.PID)
-	ContainerDelete(name)
-	return nil
+	return removeState(name)
+}
+
+// ContainerDelete removes the rootfs of a stopped container.
+func ContainerDelete(name string) error {
+	if isRunning(name) {
+		return fmt.Errorf("container %s is running", name)
+	}
+	if err := removeState(name); err != nil {
+		return err
+	}
+	return RootfsDelete(name)
 }
 
 // isContainerProcess checks whether the process recorded in the state is
@@ -231,46 +253,30 @@ func setupContainerNetworks(name string, networks []NetworkConfig, pid int) erro
 	return nil
 }
 
-// killAndCleanup terminates the init process and removes the overlay.
-func killAndCleanup(cmd *exec.Cmd, dir string) {
-	cmd.Process.Kill()
-	cmd.Wait()
-	OverlayCleanup(dir)
-}
-
-// ContainerDelete stops and removes a container.
-func ContainerDelete(name string) error {
-	dir := containerDir(name)
-
-	// Kill process if running
-	if state, err := loadState(name); err == nil {
-		if isContainerProcess(state) {
-			slog.Info("killing container process", "name", name, "pid", state.PID)
-			syscall.Kill(state.PID, syscall.SIGTERM)
-			syscall.Kill(state.PID, syscall.SIGKILL)
-		}
-	}
-
-	// Clean up network (try indices 0-99)
+// cleanupNetworks removes the host-side veths of the container.
+func cleanupNetworks(name string) {
 	for i := 0; i < 100; i++ {
-		vethHost := VethName(name, i)
-		if !NetworkCleanup(vethHost) {
+		if !NetworkCleanup(VethName(name, i)) {
 			break
 		}
 	}
-
-	// Clean up overlay
-	OverlayCleanup(dir)
-
-	// Remove container directory
-	os.RemoveAll(dir)
-
-	return nil
 }
 
-// ContainerList returns all containers with state files.
-func ContainerList() ([]ContainerState, error) {
-	containersDir := filepath.Join(stateDir, "containers")
+// killInit terminates an init process that failed to be set up.
+func killInit(cmd *exec.Cmd) {
+	cmd.Process.Kill()
+	cmd.Wait()
+}
+
+// ContainerStatus is the state of a created container.
+type ContainerStatus struct {
+	Name  string
+	State string
+	PID   int
+}
+
+// ContainerList returns all created containers.
+func ContainerList() ([]ContainerStatus, error) {
 	entries, err := os.ReadDir(containersDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -279,31 +285,29 @@ func ContainerList() ([]ContainerState, error) {
 		return nil, err
 	}
 
-	var result []ContainerState
+	var result []ContainerStatus
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || !rootfsExists(entry.Name()) {
 			continue
 		}
-		state, err := loadState(entry.Name())
-		if err != nil {
-			continue
-		}
-		if isContainerProcess(state) {
-			result = append(result, *state)
-		}
+		result = append(result, containerStatus(entry.Name()))
 	}
 
 	return result, nil
 }
 
+func containerStatus(name string) ContainerStatus {
+	state, running := runningState(name)
+	if !running {
+		return ContainerStatus{Name: name, State: stateStopped}
+	}
+	return ContainerStatus{Name: name, State: stateRunning, PID: state.PID}
+}
+
 // ContainerExec runs a command inside an existing container's namespaces.
 func ContainerExec(name string, command []string) error {
-	state, err := loadState(name)
-	if err != nil {
-		return fmt.Errorf("container %s not found: %w", name, err)
-	}
-
-	if !isContainerProcess(state) {
+	state, running := runningState(name)
+	if !running {
 		return fmt.Errorf("container %s is not running", name)
 	}
 

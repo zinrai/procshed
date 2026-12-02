@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/goccy/go-yaml"
 	"github.com/vishvananda/netlink"
@@ -47,16 +48,11 @@ func validateConfig(cfg *Config) error {
 	}
 
 	for name, ct := range cfg.Containers {
+		if !validName(name) {
+			return fmt.Errorf("container %q: name must not be empty, \".\", \"..\" or contain \"/\"", name)
+		}
 		if ct.Rootfs == "" {
 			return fmt.Errorf("container %s: rootfs is required", name)
-		}
-
-		info, err := os.Stat(ct.Rootfs)
-		if err != nil {
-			return fmt.Errorf("container %s: rootfs %s: %w", name, ct.Rootfs, err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("container %s: rootfs %s is not a directory", name, ct.Rootfs)
 		}
 
 		for i, net := range ct.Networks {
@@ -72,4 +68,10 @@ func validateConfig(cfg *Config) error {
 	}
 
 	return nil
+}
+
+// validName reports whether name stays a single entry under the containers
+// directory, which delete removes recursively.
+func validName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/")
 }
