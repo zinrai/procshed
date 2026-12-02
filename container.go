@@ -11,10 +11,16 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Not under the rootfs directory: on tmpfs, a reboot leaves every container stopped
 const stateDir = "/run/procshed"
+
+const (
+	stopTimeout      = 10 * time.Second
+	stopPollInterval = 50 * time.Millisecond
+)
 
 const (
 	stateRunning = "running"
@@ -136,11 +142,44 @@ func ContainerStop(name string) error {
 	if state, running := runningState(name); running {
 		slog.Info("killing container process", "name", name, "pid", state.PID)
 		syscall.Kill(state.PID, syscall.SIGKILL)
+		if err := waitForExit(state); err != nil {
+			return err
+		}
 	}
 
 	cleanupNetworks(name)
 
 	return removeState(name)
+}
+
+// waitForExit waits until the init process recorded in state has exited.
+// On timeout the state is left in place, so the container still shows as running.
+func waitForExit(state *ContainerState) error {
+	deadline := time.Now().Add(stopTimeout)
+	for !processExited(state) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("container %s did not exit within %s (pid %d)", state.Name, stopTimeout, state.PID)
+		}
+		time.Sleep(stopPollInterval)
+	}
+	return nil
+}
+
+// processExited reports whether the init process recorded in state has
+// exited, counting a zombie as exited.
+func processExited(state *ContainerState) bool {
+	if !isContainerProcess(state) {
+		return true
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", state.PID))
+	if err != nil {
+		return true
+	}
+	// Not waiting for the zombie to be reaped: that is up to whichever process
+	// adopted it, and the kernel has ended every process in the PID namespace
+	// before its init becomes a zombie
+	processState, err := parseProcessState(string(data))
+	return err == nil && processState == "Z"
 }
 
 // ContainerDelete removes the rootfs of a stopped container.
@@ -208,6 +247,22 @@ func parseStartTime(content string) (uint64, error) {
 	}
 
 	return startTime, nil
+}
+
+// parseProcessState extracts the state (field 3) from the content of
+// /proc/<pid>/stat, such as "R", "S", "D" or "Z".
+func parseProcessState(content string) (string, error) {
+	closeParen := strings.LastIndex(content, ")")
+	if closeParen < 0 {
+		return "", fmt.Errorf("unexpected format in proc stat: no closing parenthesis")
+	}
+
+	fields := strings.Fields(content[closeParen+1:])
+	if len(fields) == 0 {
+		return "", fmt.Errorf("no state in proc stat")
+	}
+
+	return fields[0], nil
 }
 
 // startInitProcess re-execs the procshed binary with the "init" command

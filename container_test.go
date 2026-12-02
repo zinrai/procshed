@@ -107,3 +107,39 @@ func TestCommandExitCodeNotExitError(t *testing.T) {
 		t.Errorf("commandExitCode() error = %v, want %v", err, notRun)
 	}
 }
+
+func TestParseProcessState(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "running",
+			content: "1234 (bash) R 1233 1234 1234 0 -1 4194304 500 0 0 0 10 5 0 0 20 0 1 0 12345678",
+			want:    "R",
+		},
+		{
+			name:    "zombie with parentheses in comm",
+			content: "100 (a) R (b)) Z 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55555",
+			want:    "Z",
+		},
+		{
+			name:    "uninterruptible sleep",
+			content: "42 (procshed) D 1 42 42 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 1 0 99999",
+			want:    "D",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseProcessState(tt.content)
+			if err != nil {
+				t.Fatalf("parseProcessState() error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("parseProcessState() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
