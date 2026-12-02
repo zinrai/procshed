@@ -20,7 +20,7 @@ func VethName(containerName string, index int) string {
 }
 
 // NetworkSetup creates a veth pair, connects one end to the bridge,
-// and moves the other end into the container's network namespace.
+// with the other end created in the container's network namespace.
 // If address is empty, the interface is brought up without an IP address
 // or default route. Otherwise, the address is assigned and a default
 // route via the derived gateway is added.
@@ -41,12 +41,14 @@ func NetworkSetup(vethHost, vethContainer, bridgeName, address string, pid int) 
 		return fmt.Errorf("finding bridge %s: %w", bridgeName, err)
 	}
 
-	// Create veth pair
+	// Not created in the host netns and moved afterwards: the peer name would
+	// collide with a host interface of the same name
 	veth := &netlink.Veth{
 		LinkAttrs: netlink.LinkAttrs{
 			Name: vethHost,
 		},
-		PeerName: vethContainer,
+		PeerName:      vethContainer,
+		PeerNamespace: netlink.NsPid(pid),
 	}
 	if err := netlink.LinkAdd(veth); err != nil {
 		return fmt.Errorf("creating veth pair: %w", err)
@@ -64,17 +66,6 @@ func NetworkSetup(vethHost, vethContainer, bridgeName, address string, pid int) 
 	if err := netlink.LinkSetUp(hostLink); err != nil {
 		netlink.LinkDel(hostLink)
 		return fmt.Errorf("setting %s up: %w", vethHost, err)
-	}
-
-	// Move container side into the container's network namespace
-	containerLink, err := netlink.LinkByName(vethContainer)
-	if err != nil {
-		netlink.LinkDel(hostLink)
-		return fmt.Errorf("finding %s: %w", vethContainer, err)
-	}
-	if err := netlink.LinkSetNsPid(containerLink, pid); err != nil {
-		netlink.LinkDel(hostLink)
-		return fmt.Errorf("moving %s to pid %d ns: %w", vethContainer, pid, err)
 	}
 
 	// Enter the container's network namespace to configure the interface
