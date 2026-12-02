@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -58,5 +60,20 @@ func RootfsCreate(name, template string) error {
 
 // RootfsDelete removes the container's rootfs.
 func RootfsDelete(name string) error {
-	return os.RemoveAll(containerDir(name))
+	src := rootfsDir(name)
+	trash := src + ".deleting"
+	if err := os.RemoveAll(trash); err != nil {
+		return fmt.Errorf("removing %s: %w", trash, err)
+	}
+
+	// Not removed in place: an interrupted removal would leave a partial rootfs
+	// that create takes for a complete one
+	if err := os.Rename(src, trash); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("renaming %s: %w", src, err)
+	}
+
+	if err := os.RemoveAll(containerDir(name)); err != nil {
+		return fmt.Errorf("removing %s: %w", containerDir(name), err)
+	}
+	return nil
 }
