@@ -21,7 +21,7 @@ const (
 	stateStopped = "stopped"
 )
 
-// ContainerState is persisted to disk for each running container.
+// ContainerState records the init process of a running container.
 type ContainerState struct {
 	Name      string `json:"name"`
 	PID       int    `json:"pid"`
