@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 )
@@ -21,7 +22,7 @@ type InitConfig struct {
 //   - mount /proc, /dev, /sys
 //   - pivot_root
 //   - set hostname
-//   - exec the user command
+//   - reap adopted processes as PID 1
 func cmdInit() {
 	data := os.Getenv("PROCSHED_INIT")
 	if data == "" {
@@ -38,6 +39,35 @@ func cmdInit() {
 	if err := nsInit(&cfg); err != nil {
 		slog.Error("init failed", "error", err)
 		os.Exit(1)
+	}
+
+	reapForever()
+}
+
+// reapForever does the job of PID 1: it never exits and reaps the processes
+// it adopts. It never returns.
+func reapForever() {
+	// Not left to the Go runtime: its default action for a signal ends the
+	// process, and the container ends with PID 1
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals)
+
+	for sig := range signals {
+		if sig == syscall.SIGCHLD {
+			reapChildren()
+		}
+	}
+}
+
+// reapChildren reaps every child that has exited.
+func reapChildren() {
+	// Not one Wait4 per SIGCHLD: signals coalesce, so one SIGCHLD may stand
+	// for several exits
+	for {
+		pid, err := syscall.Wait4(-1, nil, syscall.WNOHANG, nil)
+		if pid <= 0 || err != nil {
+			return
+		}
 	}
 }
 
@@ -62,11 +92,7 @@ func nsInit(cfg *InitConfig) error {
 		return fmt.Errorf("sethostname: %w", err)
 	}
 
-	// Wait for network setup by sleeping briefly.
-	// The parent process sets up veth after this process starts.
-	// The user command will be executed by the parent via nsenter,
-	// so this init process just keeps the namespaces alive.
-	select {}
+	return nil
 }
 
 func pivotRoot(newRoot string) error {
