@@ -62,8 +62,10 @@ overlayfs is not used. An upper layer only makes sense on top of the lower layer
 | Net namespace               | Network interfaces, routing tables, and iptables are isolated               |
 | /proc mount                 | Provides a /proc corresponding to the PID namespace                         |
 | /sys read-only bind mount   | Exposes kernel device information as read-only                              |
+| /dev on tmpfs               | The rootfs's own /dev is hidden; nothing written to /dev persists           |
 | /dev individual bind mount  | Only /dev/null, /dev/zero, /dev/random, /dev/urandom, /dev/tty are provided |
 | /dev/pts newinstance        | Pseudo-terminal set independent from the host                               |
+| /dev/shm on tmpfs           | POSIX shared memory private to the container                                |
 
 ### What is not implemented
 

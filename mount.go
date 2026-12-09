@@ -16,6 +16,15 @@ var bindDevices = []string{
 	"/dev/tty",
 }
 
+// Symlinks made in the container's /dev, by name.
+var devLinks = map[string]string{
+	"ptmx":   "pts/ptmx",
+	"fd":     "/proc/self/fd",
+	"stdin":  "/proc/self/fd/0",
+	"stdout": "/proc/self/fd/1",
+	"stderr": "/proc/self/fd/2",
+}
+
 // SetupMounts prepares /proc, /dev, /sys inside the new rootfs.
 // This is called from the child process inside the new mount namespace,
 // before pivot_root.
@@ -41,34 +50,49 @@ func setupDev(rootfs string) error {
 		return err
 	}
 
+	// A tmpfs over the rootfs's own /dev, not binding onto the nodes the
+	// template holds: those are then neither opened, which for a tty node
+	// fails with ENXIO without a controlling terminal, nor reachable from
+	// the container, and nothing written to /dev stays in the rootfs.
+	if err := syscall.Mount("tmpfs", devDir, "tmpfs", syscall.MS_NOSUID, "mode=755"); err != nil {
+		return fmt.Errorf("mounting tmpfs: %w", err)
+	}
+
 	// Bind mount individual device files
 	for _, dev := range bindDevices {
 		target := filepath.Join(rootfs, dev)
-
-		// Create the target file if it doesn't exist
-		if err := touchFile(target); err != nil {
+		if err := os.WriteFile(target, nil, 0644); err != nil {
 			return fmt.Errorf("creating %s: %w", target, err)
 		}
-
 		if err := syscall.Mount(dev, target, "", syscall.MS_BIND, ""); err != nil {
 			return fmt.Errorf("bind mount %s: %w", dev, err)
 		}
 	}
 
 	// Mount devpts for pseudo-terminals
-	ptsDir := filepath.Join(rootfs, "dev", "pts")
-	if err := os.MkdirAll(ptsDir, 0755); err != nil {
+	ptsDir := filepath.Join(devDir, "pts")
+	if err := os.Mkdir(ptsDir, 0755); err != nil {
 		return err
 	}
 	if err := syscall.Mount("devpts", ptsDir, "devpts", 0, "newinstance,ptmxmode=0666"); err != nil {
 		return fmt.Errorf("mounting devpts: %w", err)
 	}
 
-	// Symlink /dev/ptmx to /dev/pts/ptmx
-	ptmx := filepath.Join(rootfs, "dev", "ptmx")
-	os.Remove(ptmx) // Remove if exists
-	if err := os.Symlink("pts/ptmx", ptmx); err != nil {
-		return fmt.Errorf("symlink ptmx: %w", err)
+	// Container-private POSIX shared memory
+	shmDir := filepath.Join(devDir, "shm")
+	if err := os.Mkdir(shmDir, 0755); err != nil {
+		return err
+	}
+	if err := syscall.Mount("tmpfs", shmDir, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "mode=1777"); err != nil {
+		return fmt.Errorf("mounting /dev/shm: %w", err)
+	}
+
+	// The symlinks a /dev is expected to hold, which the tmpfs hides with
+	// the rest of the template's /dev
+	for name, target := range devLinks {
+		if err := os.Symlink(target, filepath.Join(devDir, name)); err != nil {
+			return fmt.Errorf("symlink %s: %w", name, err)
+		}
 	}
 
 	return nil
@@ -105,17 +129,4 @@ func setupSys(rootfs string) error {
 	}
 
 	return nil
-}
-
-func touchFile(path string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	return f.Close()
 }
